@@ -127,7 +127,7 @@ def main(input_path: str,
         # Filter to processable paragraphs
         processable_paragraphs, skipped_count = get_processable_paragraphs(all_p_elements)
         
-        metrics.metrics["total_paragraphs"] = len(all_p_elements)
+        # Don't set total_paragraphs here - it will be counted as we process
         metrics.metrics["paragraphs_skipped"] = skipped_count
         
         if not processable_paragraphs:

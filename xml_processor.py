@@ -196,8 +196,11 @@ def inject_multiple_errors(p_element: etree._Element,
         })
     
     # Clear paragraph and rebuild with segments
+    # CRITICAL: Save tail (whitespace after </p>) before clearing
+    saved_tail = p_element.tail
     p_element.text = ""
     p_element.clear()
+    p_element.tail = saved_tail  # Restore whitespace
     
     for i, segment in enumerate(segments):
         if segment['type'] == 'text':
