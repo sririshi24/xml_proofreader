@@ -59,6 +59,7 @@ def build_prompt(language: str,
     prompt = f"""You are a professional proofreader. Analyze texts and identify errors.
 
 Language: {language}
+Apply all standard conventions for the "{language}" locale (BCP-47).
 
 Style Guide Summary:
 {style_guide_summary}
@@ -228,16 +229,17 @@ def parse_api_response(response_text: str, save_debug: bool = False) -> List[Dic
 
 class Proofreader:
     """
-    Proofreader using OpenAI API.
+    Proofreader using OpenAI API with optional RAG-based style guide retrieval.
     """
     
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini"):
+    def __init__(self, api_key: str, model: str = "gpt-4o-mini", retriever=None):
         """
         Initialize proofreader.
         
         Args:
             api_key: OpenAI API key
             model: Model name to use
+            retriever: Optional StyleGuideRetriever instance for RAG-based retrieval
         """
         if OpenAI is None:
             raise ImportError(
@@ -247,24 +249,71 @@ class Proofreader:
         
         self.client = OpenAI(api_key=api_key)
         self.model = model
-        logger.info(f"Initialized proofreader with model: {model}")
+        self.retriever = retriever
+        
+        if retriever:
+            logger.info(f"Initialized proofreader with model: {model} (RAG retrieval enabled)")
+        else:
+            logger.info(f"Initialized proofreader with model: {model}")
+    
+    def _get_relevant_rules_for_batch(self, batch: List[tuple]) -> str:
+        """
+        Retrieve relevant style guide rules for a batch of paragraphs.
+        
+        Uses batch-level retrieval strategy: concatenates all paragraph texts
+        and retrieves rules once for the entire batch.
+        
+        Args:
+            batch: List of (index, element, text) tuples
+            
+        Returns:
+            Formatted style guide text for LLM prompt
+        """
+        if not self.retriever:
+            return "Standard English grammar and spelling rules."
+        
+        # Concatenate all paragraph texts from the batch
+        combined_text = " ".join([text for _, _, text in batch])
+        
+        # Retrieve relevant rules (top 10 for batch)
+        logger.debug(f"Retrieving rules for batch of {len(batch)} paragraphs")
+        rules = self.retriever.retrieve(combined_text, top_k=10)
+        
+        if rules:
+            logger.debug(f"Retrieved {len(rules)} rules (top similarity: {rules[0].score:.3f})")
+        
+        # Format for prompt
+        formatted_rules = self.retriever.format_for_prompt(rules)
+        
+        return formatted_rules
     
     def proofread_batch(self, 
                        paragraphs: List[tuple],
                        language: str,
-                       style_guide_summary: str) -> List[Dict]:
+                       style_guide_summary: Optional[str] = None) -> List[Dict]:
         """
         Proofread a batch of paragraphs.
         
         Args:
             paragraphs: List of (index, element, text) tuples
             language: Language code
-            style_guide_summary: Style guide text
+            style_guide_summary: Style guide text (optional if retriever is set)
             
         Returns:
             List of error dictionaries per paragraph
         """
-        prompt = build_prompt(language, style_guide_summary, paragraphs)
+        # Get style guide text - either from retriever or provided summary
+        if self.retriever:
+            style_guide_text = self._get_relevant_rules_for_batch(paragraphs)
+            logger.debug("Using RAG-retrieved rules for this batch")
+        elif style_guide_summary:
+            style_guide_text = style_guide_summary
+            logger.debug("Using provided style guide summary")
+        else:
+            style_guide_text = "Standard English grammar and spelling rules."
+            logger.warning("No style guide provided, using defaults")
+        
+        prompt = build_prompt(language, style_guide_text, paragraphs)
         
         logger.debug(f"Sending batch of {len(paragraphs)} paragraphs to API")
         
@@ -279,7 +328,7 @@ class Proofreader:
     def proofread_all(self,
                      paragraphs: List[tuple],
                      language: str,
-                     style_guide_summary: str,
+                     style_guide_summary: Optional[str] = None,
                      batch_size: int = 5) -> Dict[int, List[Dict]]:
         """
         Proofread all paragraphs in batches.
@@ -287,7 +336,7 @@ class Proofreader:
         Args:
             paragraphs: List of (index, element, text) tuples
             language: Language code
-            style_guide_summary: Style guide text
+            style_guide_summary: Style guide text (optional if retriever is set)
             batch_size: Batch size
             
         Returns:

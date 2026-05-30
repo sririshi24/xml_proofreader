@@ -9,6 +9,13 @@ cd xml_proofreader
 pip install -r requirements.txt
 ```
 
+This installs all dependencies including:
+- OpenAI API client
+- RAG retrieval support (sentence-transformers, faiss-cpu)
+- XML processing libraries
+
+**Note**: First run will download a 22MB embedding model for RAG retrieval.
+
 ## Step 2: Configure API Key
 
 ```bash
@@ -29,27 +36,18 @@ OPENAI_API_KEY=sk-your-actual-key-here
 ```bash
 # Process the example input file
 python main.py \
-  --input instructions/example_input.xml \
+  --input data/example_input.xml \
   --lang en \
+  --styleguide "data/Style Guide.docx" \
   --verbose
 ```
 
 Expected output:
-- `instructions/example_input.corrected.xml` - XML with error tags
-- `instructions/example_input.corrected_metrics.json` - Processing metrics
+- `data/example_input.corrected.xml` - XML with error tags
+- `data/example_input.corrected_metrics.json` - Processing metrics
 - Console summary of errors found
 
-## Step 4: Run Tests (Optional)
-
-```bash
-# Run all tests
-pytest tests/ -v
-
-# Run specific test
-pytest tests/test_xml_processor.py -v
-```
-
-## Step 5: Process Your Own Files
+## Step 4: Process Your Own Files
 
 ```bash
 # Basic usage
@@ -80,7 +78,6 @@ Your XML may only have mixed-content paragraphs. Check logs for skipped paragrap
 ## Next Steps
 
 - Read [README.md](README.md) for full documentation
-- Check [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) for design details
 - Explore test files in `tests/` for usage examples
 
 ## Quick Command Reference
@@ -100,6 +97,13 @@ python main.py -i file.xml -l en -v
 
 # Larger batches for speed
 python main.py -i file.xml -l en -b 10
+
+# Disable RAG (use full style guide)
+python main.py -i file.xml -l en -s guide.docx --no-rag
+
+# Locale-specific processing
+python main.py -i file.xml -l fr -s guide_fr.docx  # French
+python main.py -i file.xml -l en-GB -s guide_gb.docx  # British English
 ```
 
 ## What to Expect

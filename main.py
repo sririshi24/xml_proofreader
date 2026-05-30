@@ -18,12 +18,23 @@ from dotenv import load_dotenv
 # Import our modules
 from xml_processor import (
     parse_xml, extract_p_elements, extract_text_from_p,
-    get_processable_paragraphs, inject_multiple_errors, write_xml
+    get_processable_paragraphs, inject_multiple_errors, write_xml,
+    find_text_position
 )
 from proofreader import Proofreader
 from styleguide import load_styleguide, get_default_styleguide, format_styleguide_for_prompt
 from validator import validate_invariant, ValidationError
 from utils import setup_logger, MetricsCollector
+
+# Try to import semantic retriever (optional, graceful fallback)
+try:
+    from styleguide_retriever import StyleGuideRetriever
+    RETRIEVER_AVAILABLE = True
+except ImportError:
+    RETRIEVER_AVAILABLE = False
+    logger_temp = logging.getLogger("xml_proofreader")
+    logger_temp.warning("StyleGuideRetriever not available (missing dependencies)")
+    logger_temp.warning("Falling back to full style guide approach")
 
 
 # Load environment variables
@@ -51,6 +62,8 @@ logger = setup_logger()
 @click.option('--model', '-m', 'model',
               default='gpt-4o-mini',
               help='OpenAI model to use (default: gpt-4o-mini)')
+@click.option('--no-rag', is_flag=True,
+              help='Disable RAG semantic retrieval and use full style guide instead')
 @click.option('--verbose', '-v', is_flag=True,
               help='Enable verbose logging')
 def main(input_path: str, 
@@ -59,6 +72,7 @@ def main(input_path: str,
          output_path: str,
          batch_size: int,
          model: str,
+         no_rag: bool,
          verbose: bool):
     """
     XML Proofreader - Detect and mark errors in XML paragraphs using GenAI.
@@ -101,16 +115,48 @@ def main(input_path: str,
             logger.error("Please set it in .env file or environment variables")
             sys.exit(1)
         
-        # Load style guide
-        if styleguide_path:
-            styleguide_path = Path(styleguide_path)
-            logger.info(f"Style guide: {styleguide_path}")
-            styleguide = load_styleguide(styleguide_path)
-        else:
-            logger.info("No style guide provided, using default rules")
-            styleguide = get_default_styleguide()
+        # Initialize retriever or load style guide
+        retriever = None
+        style_guide_summary = None
         
-        style_guide_summary = format_styleguide_for_prompt(styleguide)
+        # RAG is now the default (use --no-rag to disable)
+        use_rag = not no_rag
+        
+        if use_rag:
+            # Use RAG-based semantic retrieval (DEFAULT)
+            if not RETRIEVER_AVAILABLE:
+                logger.warning("RAG dependencies not available, falling back to full style guide")
+                logger.warning("Install RAG support with: pip install sentence-transformers faiss-cpu")
+                use_rag = False
+            else:
+                logger.info("\n--- Style Guide: RAG Semantic Retrieval (Default) ---")
+            if styleguide_path:
+                styleguide_path = Path(styleguide_path)
+                logger.info(f"Style guide: {styleguide_path}")
+                logger.info("Initializing semantic retriever...")
+                retriever = StyleGuideRetriever(styleguide_path)
+            else:
+                logger.info("No style guide provided, using default rules with RAG")
+                retriever = StyleGuideRetriever()
+            
+                stats = retriever.get_stats()
+                logger.info(f"✓ Loaded {stats['total_rules']} rules")
+                logger.info(f"✓ Model: {stats['model']} ({stats['dimension']} dims)")
+                logger.info(f"✓ Retrieval mode: Batch-level (top 10 rules per batch)")
+        
+        if not use_rag:
+            # Use traditional full style guide approach (fallback or --no-rag)
+            logger.info("\n--- Style Guide: Traditional Approach (Full Guide) ---")
+            if styleguide_path:
+                styleguide_path = Path(styleguide_path)
+                logger.info(f"Style guide: {styleguide_path}")
+                styleguide = load_styleguide(styleguide_path)
+            else:
+                logger.info("No style guide provided, using default rules")
+                styleguide = get_default_styleguide()
+            
+            style_guide_summary = format_styleguide_for_prompt(styleguide)
+            logger.info(f"✓ Loaded style guide (~{len(style_guide_summary)//4} tokens)")
         
         # Parse XML
         logger.info("\n--- Step 1: Parse XML ---")
@@ -143,14 +189,14 @@ def main(input_path: str,
         
         # Initialize proofreader
         logger.info("\n--- Step 3: Initialize Proofreader ---")
-        proofreader = Proofreader(api_key=api_key, model=model)
+        proofreader = Proofreader(api_key=api_key, model=model, retriever=retriever)
         
         # Proofread all paragraphs
         logger.info("\n--- Step 4: Proofread Paragraphs ---")
         all_errors = proofreader.proofread_all(
             paragraph_data,
             language,
-            style_guide_summary,
+            style_guide_summary,  # Will be None if using RAG
             batch_size
         )
         
@@ -159,8 +205,68 @@ def main(input_path: str,
         metrics.metrics["genai_api_calls"] = num_batches
         metrics.estimate_cost(model)
         
+        # Validate no overlapping errors
+        logger.info("\n--- Step 5: Validate No Overlapping Errors ---")
+        for para_idx, errors in all_errors.items():
+            if len(errors) > 1:
+                idx, p_elem, text = paragraph_data[para_idx]
+                
+                # Find positions for all errors and map to original error objects
+                errors_with_pos = []
+                for err_idx, error in enumerate(errors):
+                    position = find_text_position(text, error['incorrect_text'])
+                    if position:
+                        errors_with_pos.append({
+                            'start': position[0],
+                            'end': position[1],
+                            'length': position[1] - position[0],
+                            'incorrect_text': error['incorrect_text'],
+                            'original_index': err_idx,
+                            'error_obj': error
+                        })
+                
+                # Check for overlaps and remove shorter ones
+                if len(errors_with_pos) > 1:
+                    sorted_errors = sorted(errors_with_pos, key=lambda x: x['start'])
+                    indices_to_remove = set()
+                    
+                    for i in range(len(sorted_errors) - 1):
+                        current_end = sorted_errors[i]['end']
+                        next_start = sorted_errors[i + 1]['start']
+                        
+                        if current_end > next_start:
+                            # Overlap detected - remove the shorter one
+                            current_len = sorted_errors[i]['length']
+                            next_len = sorted_errors[i + 1]['length']
+                            
+                            if current_len >= next_len:
+                                # Keep current (longer/equal), remove next (shorter)
+                                to_remove = sorted_errors[i + 1]
+                                to_keep = sorted_errors[i]
+                            else:
+                                # Keep next (longer), remove current (shorter)
+                                to_remove = sorted_errors[i]
+                                to_keep = sorted_errors[i + 1]
+                            
+                            indices_to_remove.add(to_remove['original_index'])
+                            
+                            logger.warning(
+                                f"\nOVERLAPPING ERRORS detected in paragraph {para_idx}:\n"
+                                f"  Keep:   '{to_keep['incorrect_text']}' (pos {to_keep['start']}-{to_keep['end']}, length {to_keep['length']})\n"
+                                f"  Remove: '{to_remove['incorrect_text']}' (pos {to_remove['start']}-{to_remove['end']}, length {to_remove['length']})\n"
+                                f"  → Removing shorter/redundant correction to prevent corruption."
+                            )
+                    
+                    # Filter out overlapping errors
+                    if indices_to_remove:
+                        filtered_errors = [e for i, e in enumerate(errors) if i not in indices_to_remove]
+                        all_errors[para_idx] = filtered_errors
+                        logger.info(f"  Paragraph {para_idx}: Kept {len(filtered_errors)}/{len(errors)} corrections")
+        
+        logger.info("✓ Overlap validation completed")
+        
         # Inject errors
-        logger.info("\n--- Step 5: Inject Error Tags ---")
+        logger.info("\n--- Step 6: Inject Error Tags ---")
         for para_idx, errors in all_errors.items():
             if errors:
                 idx, p_elem, text = paragraph_data[para_idx]
@@ -173,7 +279,7 @@ def main(input_path: str,
                 metrics.add_paragraph(processed=True)
         
         # Validate
-        logger.info("\n--- Step 6: Validate Invariant ---")
+        logger.info("\n--- Step 7: Validate Invariant ---")
         try:
             validate_invariant(original_tree, working_tree)
         except ValidationError as e:
@@ -182,7 +288,7 @@ def main(input_path: str,
             sys.exit(1)
         
         # Write output
-        logger.info("\n--- Step 7: Write Output ---")
+        logger.info("\n--- Step 8: Write Output ---")
         write_xml(working_tree, output_path)
         
         # Stop timer and save metrics
