@@ -20,13 +20,33 @@ __pycache__/
 # Debug files
 debug/
 
+# Cache directory (RAG embeddings and FAISS indices)
+cache/
+
+# Backup files
+*.backup
+
 # Virtual environments
 venv/
 env/
 ENV/
 
-#Data folder
-data/
+# Python distribution
+*.egg-info
+dist/
+build/
 
-#Instructions folder
+# OS-specific files
+.DS_Store
+Thumbs.db
+
+# Lock files
+.~lock.*
+
+# Data folder (ignore all except example files)
+data/
+!data/example_input.xml
+!data/Style Guide.docx
+
+# Instructions folder (ignore all)
 instructions/

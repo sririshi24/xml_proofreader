@@ -1,6 +1,6 @@
 # XML Proofreader
 
-A production-grade CLI application that uses GenAI (OpenAI) to detect and mark errors in XML documents while maintaining strict text-length invariance. The tool injects `<error>` tags with corrections without modifying the original text content.
+A CLI application that uses OpenAI models to detect and mark errors in XML paragraph elements while preserving the original text. The tool injects `<error>` tags with corrections without modifying the original text content.
 
 ## Overview
 
@@ -14,13 +14,33 @@ This application:
 
 ## Key Features
 
-✅ **Text Invariance Guaranteed** - Original text preserved byte-for-byte (excluding error tags)  
-✅ **GenAI-Powered** - Uses OpenAI GPT-4o-mini for intelligent error detection  
-✅ **Batch Processing** - Processes multiple paragraphs per API call for 4x speed improvement  
-✅ **Style Guide Support** - Accepts custom .docx style guides  
-✅ **Validation Safety Net** - Verifies text invariance before saving  
-✅ **Detailed Metrics** - Tracks errors, processing time, and estimated costs  
-✅ **Production Ready** - Robust error handling, logging, and testing
+✅ **Text Invariance** - Original text preserved byte-for-byte (excluding error tags)  
+✅ **Semantic Style-Guide Retrieval** - Sends only relevant style-guide rules to reduce prompt size  
+✅ **Locale-Aware** - Follows BCP-47 locale conventions (dates, numbers, punctuation)  
+✅ **Batch Processing** - Processes multiple paragraphs per API call  
+✅ **Validation** - Verifies text invariance before saving output  
+✅ **Custom Style Guides** - Accepts .docx style guide documents
+
+## Assumptions
+
+- Style guides are provided as .docx documents
+- Only `<p>` elements require proofreading
+- Paragraphs containing nested XML tags (mixed content) are skipped
+- OpenAI API access is available via API key
+
+## Known Limitations
+
+- **Mixed-content paragraphs** (containing nested `<b>`, `<i>`, etc.) are skipped to avoid structural corruption
+- ** Retrival accuracy** This may miss some rules as this needs to be tested and tuned iteratively for best result
+- ** LLM response accuracy** With less tuning this may produce wrong results , as we need to optmize the promt with more evaluation 
+
+## Design Rationale
+
+The main challenge was incorporating large style guides efficiently.
+
+Rather than sending the entire style guide to the LLM for every paragraph batch, the application uses semantic retrieval (embeddings + FAISS) to select only the most relevant style-guide rules. This reduces prompt size while keeping the proofreading process aligned with the provided editorial guidance.
+
+A validation step verifies that the output preserves the original paragraph text and only introduces `<error>` tags.
 
 ## Installation
 
@@ -34,13 +54,15 @@ This application:
 # Clone or download the project
 cd xml_proofreader
 
-# Install dependencies
+# Install dependencies (includes RAG retrieval support)
 pip install -r requirements.txt
 
 # Configure environment
 cp .env.example .env
 # Edit .env and add your OPENAI_API_KEY
 ```
+
+**Note**: First run will download a 22MB embedding model for RAG retrieval (~5 seconds).
 
 ## Usage
 
@@ -74,11 +96,12 @@ python main.py \
 | Option | Short | Description | Default |
 |--------|-------|-------------|---------|
 | `--input` | `-i` | Input XML file path (required) | - |
-| `--lang` | `-l` | Language code (required, e.g., en, fr) | - |
+| `--lang` | `-l` | Language code (required, BCP-47: en, fr, en-GB) | - |
 | `--styleguide` | `-s` | Style guide .docx file (optional) | None |
 | `--output` | `-o` | Output file path | `<input>.corrected.xml` |
 | `--batch-size` | `-b` | Paragraphs per API call | 5 |
 | `--model` | `-m` | OpenAI model to use | gpt-4o-mini |
+| `--no-rag` | | Disable RAG semantic retrieval, use full style guide | False |
 | `--verbose` | `-v` | Enable verbose logging | False |
 
 ## Example
@@ -122,74 +145,53 @@ python main.py \
 }
 ```
 
-## Architecture Decisions
+## Semantic Style-Guide Retrieval
 
+The application uses semantic search to retrieve only relevant style-guide rules for each paragraph batch:
 
-### Why Pure-Text Paragraphs Only?
+1. Style guide is parsed into individual rules
+2. Embeddings are generated and cached (sentence-transformers)
+3. For each batch, the system retrieves the top 10 semantically similar rules
+4. Only relevant rules are sent to the LLM
 
-XML with mixed content (e.g., `<p>Hello <b>world</b> text</p>`) is complex to edit correctly due to:
-- Text distributed across `.text`, `.tail` attributes
-- Risk of corrupting spacing and structure
-- Significant development time required
+This reduces prompt size compared to sending the entire style guide.
 
-**Decision**: Process only pure-text `<p>` elements (no nested tags) to:
-- ✅ Avoid structural corruption risks
-- ✅ Ensure reliability under time constraints
-- ✅ Maintain professional quality
+**To use full style guide instead:**
+```bash
+python main.py -i doc.xml -l en -s guide.docx --no-rag
+```
 
-Mixed-content paragraphs are safely skipped and preserved unchanged.
+## Locale Support
 
-### Why Text-Matching with Context?
+The `--lang` parameter (BCP-47 format) instructs the LLM to follow locale-specific conventions:
 
-LLMs are unreliable at providing character offsets. Instead:
-- **Approach**: LLM returns the "smallest uniquely identifiable incorrect phrase"
-- **Matching**: Use Python's `str.find()` to locate text in paragraph
-- **Disambiguation**: For repeated words, LLM includes surrounding context
-- **Example**: Instead of `"the"` (ambiguous), LLM returns `"the dog"` (unique)
+```bash
+python main.py -i doc.xml -l en-GB -s guide.docx  # British English
+python main.py -i doc.xml -l fr -s guide.docx     # French
+```
 
-### Why lxml for XML Parsing?
+The LLM applies appropriate date formats, number formats, quotation marks, and spelling conventions based on the locale.
 
-- Preserves namespaces, CDATA, and formatting
-- Powerful XPath support
-- `itertext()` method correctly extracts all text including tails
-- Industry-standard for robust XML processing
+## Key Implementation Decisions
 
-### How Text Invariance is Guaranteed
+### 1. Semantic Style-Guide Retrieval
 
-1. **Design Pattern**: Original text always placed inside `<error>` tags
-   ```xml
-   <error correction="correct">incorrect</error>
-   ```
+Style guides often contain 100+ rules, but only a few are relevant to any given paragraph. The application uses embeddings (sentence-transformers) and FAISS to retrieve the top 10 semantically similar rules for each batch. This reduces prompt size while maintaining style-guide alignment.
 
-2. **Deep Copy Architecture**: 
-   - Original tree preserved for comparison
-   - All modifications made to working copy
-   - No blind mutations
+### 2. Pure-Text Paragraphs Only
 
-3. **Validator Safety Net** (`validator.py`):
-   - Extracts complete text from both trees using `itertext()`
-   - Compares character-by-character
-   - Raises exception if ANY mismatch detected
-   - **File is NOT saved if validation fails**
+XML mixed content (e.g., `<p>Text with <b>bold</b> words</p>`) is complex to edit correctly because text is distributed across `.text` and `.tail` attributes. To avoid corruption risks, only pure-text `<p>` elements are processed. Mixed-content paragraphs are skipped and preserved unchanged.
 
-4. **`pretty_print=False`**: 
-   - Preserves original whitespace and formatting
-   - No auto-indentation changes
+### 3. Text Invariance Validation
 
-### Why Batch Processing?
+The original text must be preserved exactly (only `<error>` tags are added). The application:
+- Makes a deep copy of the XML tree before processing
+- Validates the output by comparing extracted text character-by-character
+- Refuses to save if validation fails
 
-**Performance Comparison**:
-- Without batching (100 paragraphs): 100 API calls × 500ms = **50 seconds**
-- With batching (batch_size=5): 20 API calls × 600ms = **12 seconds**
-- **4x faster** ✅
+### 4. Batch Processing
 
-Each paragraph is assigned an index, sent in batch, and errors are mapped back correctly.
-
-### Temperature=0 + JSON Mode
-
-- `temperature=0`: Deterministic, repeatable results
-- `response_format={"type": "json_object"}`: Guarantees valid JSON (no markdown blocks)
-- Critical for production reliability
+Processing paragraphs in batches (default: 5) reduces the number of API calls. Each paragraph is assigned an index so errors can be mapped back correctly.
 
 ## Project Structure
 
@@ -201,22 +203,17 @@ xml_proofreader/
 ├── styleguide.py                    # .docx parsing
 ├── validator.py                     # Text invariance verification
 ├── utils.py                         # Logging, metrics
-├── prompts/                         # Prompt documentation
-│   └── README.md
 ├── tests/                           # Unit & integration tests
 │   ├── test_xml_processor.py
 │   ├── test_validator.py
 │   ├── test_integration.py
 │   └── README.md
-├── instructions/                    # Example files
-│   ├── example_input.xml
-│   ├── example_output.xml
-│   └── sample_input.xml
+|   |__ test_xml_processor.py
 ├── requirements.txt                 # Dependencies
 ├── .env.example                     # Environment template
 ├── .gitignore
-├── IMPLEMENTATION_PLAN.md           # Detailed implementation plan
 └── README.md                        # This file
+|__ QUICKSTART.md
 ```
 
 ## How It Works
@@ -227,51 +224,13 @@ xml_proofreader/
 2. **Extract Paragraphs** - Find all `<p>` elements via XPath
 3. **Filter Pure-Text** - Process only paragraphs without nested tags
 4. **Create Batches** - Group paragraphs (default: 5 per batch)
-5. **Call OpenAI** - Send batches with style guide context
-6. **Parse Responses** - Extract error objects with corrections
-7. **Inject Error Tags** - Build new paragraph structure with `<error>` elements
-8. **Validate Invariant** - Verify text matches original exactly
-9. **Write Output** - Save corrected XML with `pretty_print=False`
-10. **Generate Metrics** - Save processing statistics to JSON
-
-### Error Injection Algorithm
-
-For multiple errors in one paragraph:
-
-1. **Find Positions**: Locate each error text in original paragraph
-2. **Sort by Position**: Order errors left-to-right
-3. **Build Segments**: Create sequence of text and error elements
-4. **Reconstruct Paragraph**: 
-   - First text → `p.text`
-   - Error elements → child nodes with `.text` = incorrect text
-   - Subsequent text → `.tail` of previous element
-
-**Key Insight**: The `.tail` attribute in lxml carries text after each element, allowing proper structure reconstruction.
-
-## Scope and Limitations
-
-### What It Does
-
-✅ Processes pure-text `<p>` elements  
-✅ Detects spelling, grammar, punctuation, capitalization errors  
-✅ Applies custom style guide rules  
-✅ Preserves all XML structure (namespaces, attributes, etc.)  
-✅ Maintains strict text-length invariance  
-✅ Provides detailed metrics and logging  
-
-### Current Limitations
-
-❌ **Mixed-content paragraphs** (with nested `<b>`, `<i>`, etc.) are skipped  
-❌ **Very long paragraphs** (>1000 words) may hit token limits  
-❌ **Ambiguous repeated words** require context (handled by prompt rules)  
-
-### Why These Limitations?
-
-These are pragmatic decisions for **time-constrained development**:
-- Mixed-content editing is complex and error-prone
-- Most technical documents use pure-text paragraphs
-- These limitations are explicitly documented
-- Skipped paragraphs are preserved unchanged (safe)
+5. **Retrieve Relevant Rules** - Use semantic search to get top 10 style-guide rules for batch
+6. **Call OpenAI** - Send batch with retrieved rules
+7. **Parse Responses** - Extract error objects with corrections
+8. **Inject Error Tags** - Build new paragraph structure with `<error>` elements
+9. **Validate Invariant** - Verify text matches original exactly
+10. **Write Output** - Save corrected XML with `pretty_print=False`
+11. **Generate Metrics** - Save processing statistics to JSON
 
 ## Testing
 
@@ -307,32 +266,15 @@ pytest tests/ --cov=. --cov-report=html
 
 ## Performance
 
-### Benchmarks
-
-- **100 paragraphs**: ~15 seconds (batch_size=5)
-- **Cost**: ~$0.0002 per 5-paragraph batch with gpt-4o-mini
-- **Example document (45 paragraphs)**: ~3 seconds, ~$0.002
-
-### Optimization Tips
-
-- Increase `--batch-size` for larger documents (5-10 recommended)
-- Use `gpt-4o-mini` for cost-effectiveness
-- Process pure-text paragraphs only (already default)
-
-## Tradeoffs & Engineering Decisions
-
-### ✅ Chose: Pure-Text Paragraphs Only
-**Why**: Avoids complex mixed-content XML editing time sink  
-**Instead of**: Full mixed-content support (too risky under time pressure)
+Typical processing times with `batch_size=5`:
+- **100 paragraphs**: ~15 seconds
+- **Estimated cost**: ~$0.0002 per 5-paragraph batch (gpt-4o-mini)
 
 ## Future Improvements
 
 - **Mixed-Content Support**: Implement proper tail handling for nested tags
-- **Regex Preprocessing**: Add fast regex rules for common errors (performance)
-- **Caching**: Cache results for repeated file processing
 - **Parallel Batching**: Process multiple batches concurrently
-- **Streaming**: Handle very large documents without loading entirely into memory
-- **Multiple Providers**: Support Anthropic Claude, Azure OpenAI
+
 
 ## Dependencies
 
@@ -340,8 +282,9 @@ pytest tests/ --cov=. --cov-report=html
 |---------|---------|---------|
 | lxml | ≥5.0.0 | XML parsing with namespace preservation |
 | python-docx | ≥1.0.0 | Style guide .docx parsing |
-| openai | ≥1.0.0 | OpenAI API client |
-| click | ≥8.0.0 | CLI framework |
+| openai | ≥1.0.0 | OpenAI API client || sentence-transformers | ≥2.2.0 | Local embeddings for RAG retrieval |
+| faiss-cpu | ≥1.7.0 | Vector search for semantic retrieval |
+| numpy | ≥1.24.0 | Array operations for embeddings || click | ≥8.0.0 | CLI framework |
 | python-dotenv | ≥1.0.0 | Environment variable management |
 | pytest | ≥8.0.0 | Testing framework |
 

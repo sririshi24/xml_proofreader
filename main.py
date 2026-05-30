@@ -26,6 +26,16 @@ from styleguide import load_styleguide, get_default_styleguide, format_styleguid
 from validator import validate_invariant, ValidationError
 from utils import setup_logger, MetricsCollector
 
+# Try to import semantic retriever (optional, graceful fallback)
+try:
+    from styleguide_retriever import StyleGuideRetriever
+    RETRIEVER_AVAILABLE = True
+except ImportError:
+    RETRIEVER_AVAILABLE = False
+    logger_temp = logging.getLogger("xml_proofreader")
+    logger_temp.warning("StyleGuideRetriever not available (missing dependencies)")
+    logger_temp.warning("Falling back to full style guide approach")
+
 
 # Load environment variables
 load_dotenv()
@@ -52,6 +62,8 @@ logger = setup_logger()
 @click.option('--model', '-m', 'model',
               default='gpt-4o-mini',
               help='OpenAI model to use (default: gpt-4o-mini)')
+@click.option('--no-rag', is_flag=True,
+              help='Disable RAG semantic retrieval and use full style guide instead')
 @click.option('--verbose', '-v', is_flag=True,
               help='Enable verbose logging')
 def main(input_path: str, 
@@ -60,6 +72,7 @@ def main(input_path: str,
          output_path: str,
          batch_size: int,
          model: str,
+         no_rag: bool,
          verbose: bool):
     """
     XML Proofreader - Detect and mark errors in XML paragraphs using GenAI.
@@ -102,16 +115,48 @@ def main(input_path: str,
             logger.error("Please set it in .env file or environment variables")
             sys.exit(1)
         
-        # Load style guide
-        if styleguide_path:
-            styleguide_path = Path(styleguide_path)
-            logger.info(f"Style guide: {styleguide_path}")
-            styleguide = load_styleguide(styleguide_path)
-        else:
-            logger.info("No style guide provided, using default rules")
-            styleguide = get_default_styleguide()
+        # Initialize retriever or load style guide
+        retriever = None
+        style_guide_summary = None
         
-        style_guide_summary = format_styleguide_for_prompt(styleguide)
+        # RAG is now the default (use --no-rag to disable)
+        use_rag = not no_rag
+        
+        if use_rag:
+            # Use RAG-based semantic retrieval (DEFAULT)
+            if not RETRIEVER_AVAILABLE:
+                logger.warning("RAG dependencies not available, falling back to full style guide")
+                logger.warning("Install RAG support with: pip install sentence-transformers faiss-cpu")
+                use_rag = False
+            else:
+                logger.info("\n--- Style Guide: RAG Semantic Retrieval (Default) ---")
+            if styleguide_path:
+                styleguide_path = Path(styleguide_path)
+                logger.info(f"Style guide: {styleguide_path}")
+                logger.info("Initializing semantic retriever...")
+                retriever = StyleGuideRetriever(styleguide_path)
+            else:
+                logger.info("No style guide provided, using default rules with RAG")
+                retriever = StyleGuideRetriever()
+            
+                stats = retriever.get_stats()
+                logger.info(f"✓ Loaded {stats['total_rules']} rules")
+                logger.info(f"✓ Model: {stats['model']} ({stats['dimension']} dims)")
+                logger.info(f"✓ Retrieval mode: Batch-level (top 10 rules per batch)")
+        
+        if not use_rag:
+            # Use traditional full style guide approach (fallback or --no-rag)
+            logger.info("\n--- Style Guide: Traditional Approach (Full Guide) ---")
+            if styleguide_path:
+                styleguide_path = Path(styleguide_path)
+                logger.info(f"Style guide: {styleguide_path}")
+                styleguide = load_styleguide(styleguide_path)
+            else:
+                logger.info("No style guide provided, using default rules")
+                styleguide = get_default_styleguide()
+            
+            style_guide_summary = format_styleguide_for_prompt(styleguide)
+            logger.info(f"✓ Loaded style guide (~{len(style_guide_summary)//4} tokens)")
         
         # Parse XML
         logger.info("\n--- Step 1: Parse XML ---")
@@ -144,14 +189,14 @@ def main(input_path: str,
         
         # Initialize proofreader
         logger.info("\n--- Step 3: Initialize Proofreader ---")
-        proofreader = Proofreader(api_key=api_key, model=model)
+        proofreader = Proofreader(api_key=api_key, model=model, retriever=retriever)
         
         # Proofread all paragraphs
         logger.info("\n--- Step 4: Proofread Paragraphs ---")
         all_errors = proofreader.proofread_all(
             paragraph_data,
             language,
-            style_guide_summary,
+            style_guide_summary,  # Will be None if using RAG
             batch_size
         )
         
